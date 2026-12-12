@@ -71,7 +71,9 @@ export function TabBar({
 }: TabBarProps) {
   const [showSnapPicker, setShowSnapPicker] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
+  const [showTabList, setShowTabList] = useState(false);
   const pickerRef = useRef<HTMLDivElement>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
   const currentDims = layoutDimensions(layout);
   const [hoverDims, setHoverDims] = useState<{ rows: number; cols: number } | null>(null);
@@ -91,17 +93,28 @@ export function TabBar({
   }, [activeId, tabs.length]);
 
   useEffect(() => {
-    if (!showPicker && !showSnapPicker) return;
+    if (tabs.length === 0 && showTabList) {
+      setShowTabList(false);
+    }
+  }, [tabs.length, showTabList]);
+
+  useEffect(() => {
+    if (!showPicker && !showSnapPicker && !showTabList) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (pickerRef.current && !pickerRef.current.contains(target)) {
         setShowPicker(false);
         setShowSnapPicker(false);
+      }
+      if (tabListRef.current && !tabListRef.current.contains(target)) {
+        setShowTabList(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setShowPicker(false);
         setShowSnapPicker(false);
+        setShowTabList(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
@@ -110,7 +123,7 @@ export function TabBar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [showPicker, showSnapPicker]);
+  }, [showPicker, showSnapPicker, showTabList]);
 
   const displayRows = hoverDims ? hoverDims.rows : currentDims.rows;
   const displayCols = hoverDims ? hoverDims.cols : currentDims.cols;
@@ -178,40 +191,128 @@ export function TabBar({
           </button>
         </div>
       )}
-      <div className="tabs" role="tablist" aria-label="Terminal terbuka" ref={tabsRef}>
-        {tabs.map((tab) => {
-          const server = servers.get(tab.serverId);
-          return (
-            <div
-              key={tab.id}
-              role="tab"
-              tabIndex={0}
-              aria-selected={tab.id === activeId}
-              className={`tab${tab.id === activeId ? " is-active" : ""}${
-                visibleIds.has(tab.id) ? " is-visible" : ""
-              } status-${tab.status}`}
-              style={{ ["--srv" as string]: serverColor(server?.color ?? "") }}
-              onClick={() => onSelect(tab.id)}
-              onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onSelect(tab.id)}
-              onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
-              title={`${tab.title} (${STATUS_LABEL[tab.status]})`}
-            >
-              <span className="tab-status" aria-label={STATUS_LABEL[tab.status]} />
-              <span className="tab-title">{tab.title}</span>
-              <button
-                type="button"
-                className="tab-close"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClose(tab.id);
-                }}
-                aria-label={`Tutup ${tab.title}`}
+      <div className="tabs-group" ref={tabListRef}>
+        <div className="tabs" role="tablist" aria-label="Terminal terbuka" ref={tabsRef}>
+          {tabs.map((tab) => {
+            const server = servers.get(tab.serverId);
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={tab.id === activeId}
+                className={`tab${tab.id === activeId ? " is-active" : ""}${
+                  visibleIds.has(tab.id) ? " is-visible" : ""
+                } status-${tab.status}`}
+                style={{ ["--srv" as string]: serverColor(server?.color ?? "") }}
+                onClick={() => onSelect(tab.id)}
+                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onSelect(tab.id)}
+                onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
+                title={`${tab.title} (${STATUS_LABEL[tab.status]})`}
               >
-                <Icon name="close" size={12} />
-              </button>
-            </div>
-          );
-        })}
+                <span className="tab-status" aria-label={STATUS_LABEL[tab.status]} />
+                <span className="tab-title">{tab.title}</span>
+                <button
+                  type="button"
+                  className="tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClose(tab.id);
+                  }}
+                  aria-label={`Tutup ${tab.title}`}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {tabs.length > 0 && (
+          <div className="tabs-dropdown-wrap">
+            <button
+              type="button"
+              className={`tabs-dropdown-btn${showTabList ? " is-on" : ""}`}
+              onClick={() => {
+                setShowTabList((v) => !v);
+                setShowPicker(false);
+                setShowSnapPicker(false);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={showTabList}
+              aria-label={`Daftar terminal terbuka (${tabs.length})`}
+              title={`Daftar terminal yang sedang berjalan (${tabs.length})`}
+            >
+              <span className="tabs-dropdown-count">{tabs.length}</span>
+              <Icon name="chevronDown" size={14} />
+            </button>
+            {showTabList && (
+              <div
+                className="tabs-dropdown-popover"
+                role="menu"
+                aria-label="Daftar terminal yang sedang berjalan"
+              >
+                <div className="tabs-dropdown-header">
+                  <span>Terminal berjalan</span>
+                  <span className="tabs-dropdown-total">{tabs.length}</span>
+                </div>
+                <div className="tabs-dropdown-list">
+                  {tabs.map((tab) => {
+                    const server = servers.get(tab.serverId);
+                    const isActive = tab.id === activeId;
+                    const isSplitVisible = !isActive && visibleIds.has(tab.id);
+                    return (
+                      <div
+                        key={tab.id}
+                        role="menuitem"
+                        tabIndex={0}
+                        className={`tabs-dropdown-item${isActive ? " is-active" : ""}${
+                          isSplitVisible ? " is-visible" : ""
+                        } status-${tab.status}`}
+                        style={{ ["--srv" as string]: serverColor(server?.color ?? "") }}
+                        onClick={() => {
+                          onSelect(tab.id);
+                          setShowTabList(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelect(tab.id);
+                            setShowTabList(false);
+                          }
+                        }}
+                        title={`${tab.title} (${STATUS_LABEL[tab.status]})`}
+                      >
+                        <span className="tab-status" aria-label={STATUS_LABEL[tab.status]} />
+                        <span className="tabs-dropdown-info">
+                          <span className="tabs-dropdown-title">{tab.title}</span>
+                          {server && (
+                            <span className="tabs-dropdown-meta">
+                              {server.name} · {STATUS_LABEL[tab.status]}
+                            </span>
+                          )}
+                        </span>
+                        {isActive && <span className="tabs-dropdown-badge is-active">Aktif</span>}
+                        {isSplitVisible && <span className="tabs-dropdown-badge">Split</span>}
+                        <button
+                          type="button"
+                          className="tabs-dropdown-close"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClose(tab.id);
+                          }}
+                          aria-label={`Tutup ${tab.title}`}
+                          title={`Tutup ${tab.title}`}
+                        >
+                          <Icon name="close" size={13} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
       <div className="font-switch" role="group" aria-label="Ukuran huruf terminal">
         <button
@@ -272,6 +373,7 @@ export function TabBar({
             onClick={() => {
               setShowPicker(false);
               setShowSnapPicker(false);
+              setShowTabList(false);
               onLayout(item.kind);
             }}
             title={item.label}
@@ -289,6 +391,7 @@ export function TabBar({
           onClick={() => {
             setShowSnapPicker((v) => !v);
             setShowPicker(false);
+            setShowTabList(false);
           }}
           title="Snap Layouts & Split lainnya (Alt+S)"
           aria-label="Snap Layouts & Split lainnya"

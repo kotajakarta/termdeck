@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   accumulateScrollLines,
+  canScrollInDirection,
   computeFlingVelocity,
   isScrolledUp,
   recordTouchSample,
@@ -58,4 +59,23 @@ test("accumulateScrollLines keeps sub-row remainder for alternate screen wheel e
 
   const up = accumulateScrollLines(0, -45, 20);
   assert.deepEqual(up, { lines: -2, remainder: -5 });
+});
+
+test("canScrollInDirection stops fling at top and bottom scrollback boundaries", () => {
+  // No scrollback at all
+  assert.equal(canScrollInDirection(0, 0, -10), false);
+  assert.equal(canScrollInDirection(0, 0, 10), false);
+
+  // At top boundary: cannot scroll further up (negative delta), can scroll down (positive delta)
+  assert.equal(canScrollInDirection(0, 100, -10), false);
+  assert.equal(canScrollInDirection(0, 100, 10), true);
+
+  // At bottom boundary: can scroll up, cannot scroll further down
+  assert.equal(canScrollInDirection(100, 100, -10), true);
+  assert.equal(canScrollInDirection(100, 100, 10), false);
+
+  // In the middle: can scroll either direction, zero delta returns false
+  assert.equal(canScrollInDirection(50, 100, -10), true);
+  assert.equal(canScrollInDirection(50, 100, 10), true);
+  assert.equal(canScrollInDirection(50, 100, 0), false);
 });

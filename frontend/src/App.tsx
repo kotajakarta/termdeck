@@ -894,7 +894,6 @@ export function App({ onLock }: { onLock: () => Promise<void> }) {
               const isThisMaximized = isSomeMaximized && maximizedTabId === tab.id;
               const visible = isSomeMaximized ? isThisMaximized : slot !== -1;
               const focused = visible && (isThisMaximized || slot === panes.focused);
-              const hasPaths = bookmarks.some((b) => b.server_id === tab.serverId);
               return (
                 <section
                   key={tab.id}
@@ -924,33 +923,6 @@ export function App({ onLock }: { onLock: () => Promise<void> }) {
                       {bookmark ? `:${bookmark.path}` : ""}
                     </code>
                     <span className="spacer" />
-                    <button
-                      type="button"
-                      className="btn btn-small pane-btn"
-                      onClick={() => openFileManager(tab.serverId, bookmark?.path ?? "~")}
-                      title="Buka File Manager (Cockpit) untuk server ini"
-                    >
-                      <Icon name="folder" size={13} /> File
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-small pane-btn"
-                      onClick={() => openContainers(tab.serverId)}
-                      title="Buka modul Containers (Podman / Docker) untuk server ini"
-                    >
-                      <Icon name="box" size={13} /> Containers
-                    </button>
-                    {hasPaths && (
-                      <button
-                        type="button"
-                        className="btn btn-small pane-btn"
-                        disabled={tab.status !== "connected"}
-                        onClick={() => setDialog({ kind: "jump", tabId: tab.id })}
-                        title="Pindah ke path tersimpan lain di terminal ini (Alt+J)"
-                      >
-                        <Icon name="jump" size={13} /> Pindah path
-                      </button>
-                    )}
                     {(tab.status === "closed" || tab.status === "error") && (
                       <button type="button" className="btn btn-small pane-btn" onClick={() => reconnectTab(tab.id)}>
                         <Icon name="refresh" size={13} /> Sambung ulang

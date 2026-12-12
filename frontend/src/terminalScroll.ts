@@ -29,6 +29,17 @@ export function isScrolledUp(
   return bufferType === "normal" && baseY > 0 && viewportY < baseY;
 }
 
+/** True when scrollback can still move in the sign direction of deltaPx without hitting a boundary. */
+export function canScrollInDirection(
+  viewportY: number,
+  baseY: number,
+  deltaPx: number,
+): boolean {
+  if (baseY <= 0 || deltaPx === 0) return false;
+  if (deltaPx < 0) return viewportY > 0;
+  return viewportY < baseY;
+}
+
 /** Keeps recent touch deltas within a short rolling time window for smooth fling estimation. */
 export function recordTouchSample(
   samples: readonly TouchSample[],

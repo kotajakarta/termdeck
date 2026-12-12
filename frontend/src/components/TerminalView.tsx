@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 
 import { api, errorMessage, openExternal, terminalSocketUrl } from "../api";
@@ -16,6 +17,7 @@ import { applyModifiers, specialKeySequence, type ModifierState, type SpecialKey
 import { formatPastedPaths, pickImages } from "../paste";
 import {
   accumulateScrollLines,
+  canScrollInDirection,
   computeFlingVelocity,
   isScrolledUp,
   recordTouchSample,
@@ -140,6 +142,8 @@ export function TerminalView({
   const visibleRef = useRef(visible);
   const modifiersRef = useRef<ModifierState>(modifiers ?? { ctrl: false, alt: false });
   const stopFlingRef = useRef<() => void>(() => {});
+  const rowHeightRef = useRef(0);
+  const showScrollBottomRef = useRef(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const callbacks = useRef({ onStatus, onReconnect, onConsumeModifiers, onStepFontSize, onBroadcastData });
@@ -182,6 +186,18 @@ export function TerminalView({
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon((_event, uri) => openExternal(uri)));
     term.open(containerRef.current as HTMLDivElement);
+    let webglAddon: WebglAddon | null = null;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        addon.dispose();
+        if (webglAddon === addon) webglAddon = null;
+      });
+      term.loadAddon(addon);
+      webglAddon = addon;
+    } catch {
+      // Fall back to xterm's default DOM renderer when WebGL is unavailable.
+    }
     termRef.current = term;
     fitRef.current = fit;
 
@@ -265,16 +281,19 @@ export function TerminalView({
         callbacks.current.onReconnect(tab.id);
       }
     });
-    const viewport = term.element?.querySelector<HTMLElement>(".xterm-viewport") ?? null;
     const screen = term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
     const syncScrollState = () => {
       const buf = term.buffer.active;
-      setShowScrollBottom(isScrolledUp(buf.type, buf.baseY, buf.viewportY));
+      const next = isScrolledUp(buf.type, buf.baseY, buf.viewportY);
+      if (showScrollBottomRef.current !== next) {
+        showScrollBottomRef.current = next;
+        setShowScrollBottom(next);
+      }
     };
     const scrollSub = term.onScroll(syncScrollState);
     const writeSub = term.onWriteParsed(syncScrollState);
-    viewport?.addEventListener("scroll", syncScrollState, { passive: true });
     const resizeSub = term.onResize(({ cols, rows }) => {
+      rowHeightRef.current = 0;
       send({ type: "resize", cols, rows });
       syncScrollState();
     });
@@ -361,35 +380,40 @@ export function TerminalView({
     };
 
     // Touch: one finger scrolls, two fingers pinch the font size.
-    // In normal scrollback mode, mutate `.xterm-viewport.scrollTop` directly for
-    // sub-pixel smooth scrolling without layout reflow or synthetic wheel bursts.
+    // In normal scrollback mode, coalesce touch deltas per animation frame and call
+    // `term.scrollLines()` directly so we never fight xterm's `syncScrollArea()`
+    // or force synchronous layout reflows during streaming output.
     // In alternate-screen or mouse-tracking apps (less, vim, htop, tmux), fall back
     // to line-accumulated wheel events so those apps receive arrow/wheel input.
-    let wheelRemainder = 0;
-    let cachedRowHeight = 0;
+    let scrollRemainder = 0;
     const getRowHeight = (): number => {
-      if (cachedRowHeight > 0) return cachedRowHeight;
+      if (rowHeightRef.current > 0) return rowHeightRef.current;
       if (!screen || term.rows === 0) return 0;
       const h = screen.getBoundingClientRect().height / term.rows;
-      if (h > 0) cachedRowHeight = h;
+      if (h > 0) rowHeightRef.current = h;
       return h;
     };
     const scrollByPixels = (dy: number, clientX: number, clientY: number): boolean => {
+      const rowHeight = getRowHeight();
+      if (rowHeight <= 0) return false;
+      const buf = term.buffer.active;
       const inNormalScrollback =
-        term.buffer.active.type === "normal" && term.modes.mouseTrackingMode === "none";
-      if (inNormalScrollback && viewport) {
-        const before = viewport.scrollTop;
-        const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-        const next = Math.max(0, Math.min(maxTop, before + dy));
-        if (next === before) return false;
-        viewport.scrollTop = next;
+        buf.type === "normal" && term.modes.mouseTrackingMode === "none";
+      if (inNormalScrollback) {
+        if (!canScrollInDirection(buf.viewportY, buf.baseY, dy)) {
+          scrollRemainder = 0;
+          return false;
+        }
+        const res = accumulateScrollLines(scrollRemainder, dy, rowHeight);
+        scrollRemainder = res.remainder;
+        if (res.lines !== 0) {
+          term.scrollLines(res.lines);
+        }
         return true;
       }
       if (!screen) return false;
-      const rowHeight = getRowHeight();
-      if (rowHeight <= 0) return false;
-      const res = accumulateScrollLines(wheelRemainder, dy, rowHeight);
-      wheelRemainder = res.remainder;
+      const res = accumulateScrollLines(scrollRemainder, dy, rowHeight);
+      scrollRemainder = res.remainder;
       if (res.lines === 0) return true;
       for (let i = 0; i < Math.abs(res.lines); i++) {
         screen.dispatchEvent(
@@ -410,9 +434,23 @@ export function TerminalView({
     let drag: { x: number; y: number; scrolling: boolean } | null = null;
     let touchSamples: TouchSample[] = [];
     let flingFrame = 0;
+    let touchMoveFrame = 0;
+    let pendingTouchDy = 0;
+    let pendingTouchX = 0;
+    let pendingTouchY = 0;
+    const flushTouchScroll = () => {
+      touchMoveFrame = 0;
+      if (pendingTouchDy === 0) return;
+      const dy = pendingTouchDy;
+      pendingTouchDy = 0;
+      scrollByPixels(dy, pendingTouchX, pendingTouchY);
+    };
     const stopFling = () => {
       if (flingFrame) cancelAnimationFrame(flingFrame);
       flingFrame = 0;
+      if (touchMoveFrame) cancelAnimationFrame(touchMoveFrame);
+      touchMoveFrame = 0;
+      pendingTouchDy = 0;
     };
     stopFlingRef.current = stopFling;
     const touchDistance = (touches: TouchList): number => {
@@ -424,8 +462,7 @@ export function TerminalView({
     const onTouchStart = (event: TouchEvent) => {
       stopFling();
       touchSamples = [];
-      wheelRemainder = 0;
-      cachedRowHeight = 0;
+      scrollRemainder = 0;
       if (event.touches.length === 2) {
         pinchStartDist = touchDistance(event.touches);
         drag = null;
@@ -463,11 +500,20 @@ export function TerminalView({
       touchSamples = recordTouchSample(touchSamples, dy, event.timeStamp);
       drag.x = touch.clientX;
       drag.y = touch.clientY;
-      scrollByPixels(dy, touch.clientX, touch.clientY);
+      pendingTouchDy += dy;
+      pendingTouchX = touch.clientX;
+      pendingTouchY = touch.clientY;
+      if (!touchMoveFrame) {
+        touchMoveFrame = requestAnimationFrame(flushTouchScroll);
+      }
     };
     const onTouchEnd = (event: TouchEvent) => {
       if (event.touches.length < 2) pinchStartDist = null;
       if (event.touches.length > 0 || !drag) return;
+      if (touchMoveFrame) {
+        cancelAnimationFrame(touchMoveFrame);
+        flushTouchScroll();
+      }
       const last = drag;
       const samples = touchSamples;
       drag = null;
@@ -551,13 +597,14 @@ export function TerminalView({
       host.removeEventListener("touchcancel", onTouchEnd, true);
       stopFling();
       stopFlingRef.current = () => {};
-      viewport?.removeEventListener("scroll", syncScrollState);
       observer.disconnect();
       scrollSub.dispose();
       writeSub.dispose();
       selectionSub.dispose();
       dataSub.dispose();
       resizeSub.dispose();
+      webglAddon?.dispose();
+      webglAddon = null;
       term.dispose();
       termRef.current = null;
     };
@@ -621,6 +668,7 @@ export function TerminalView({
     const term = termRef.current;
     if (!term) return;
     if (term.options.fontSize !== fontSize) {
+      rowHeightRef.current = 0;
       term.options.fontSize = fontSize;
       if (visibleRef.current) {
         requestAnimationFrame(() => safeFit());
@@ -653,10 +701,7 @@ export function TerminalView({
     const term = termRef.current;
     if (!term) return;
     term.scrollToBottom();
-    const viewport = term.element?.querySelector<HTMLElement>(".xterm-viewport");
-    if (viewport) {
-      viewport.scrollTop = viewport.scrollHeight;
-    }
+    showScrollBottomRef.current = false;
     setShowScrollBottom(false);
     term.focus();
   };
