@@ -14,7 +14,16 @@ import {
 } from "../lineEdit";
 import { applyModifiers, specialKeySequence, type ModifierState, type SpecialKey } from "../mobileKeys";
 import { formatPastedPaths, pickImages } from "../paste";
+import {
+  accumulateScrollLines,
+  computeFlingVelocity,
+  isScrolledUp,
+  recordTouchSample,
+  stepFling,
+  type TouchSample,
+} from "../terminalScroll";
 import type { ControlMessage, Tab, TabStatus } from "../types";
+import { Icon } from "./Icon";
 
 const THEME: ITheme = {
   background: "#141c1a",
@@ -103,11 +112,10 @@ const NOTICE_MS = 5000;
 const CLICK_SLOP_PX = 4;
 /** Finger travel (px) before a touch counts as a scroll rather than a tap. */
 const TOUCH_SCROLL_SLOP_PX = 8;
-/** Fling: velocity kept per ~16ms frame, start/stop thresholds (px/ms), max pause before lift. */
-const FLING_FRICTION = 0.95;
-const FLING_MIN_VELOCITY = 0.25;
+/** Fling: velocity kept per ~16ms frame, start/stop thresholds (px/ms). */
+const FLING_FRICTION = 0.94;
+const FLING_MIN_VELOCITY = 0.22;
 const FLING_STOP_VELOCITY = 0.03;
-const FLING_MAX_PAUSE_MS = 80;
 
 export function TerminalView({
   tab,
@@ -131,7 +139,9 @@ export function TerminalView({
   const statusRef = useRef<TabStatus>("connecting");
   const visibleRef = useRef(visible);
   const modifiersRef = useRef<ModifierState>(modifiers ?? { ctrl: false, alt: false });
+  const stopFlingRef = useRef<() => void>(() => {});
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const callbacks = useRef({ onStatus, onReconnect, onConsumeModifiers, onStepFontSize, onBroadcastData });
   callbacks.current = { onStatus, onReconnect, onConsumeModifiers, onStepFontSize, onBroadcastData };
   visibleRef.current = visible;
@@ -255,7 +265,19 @@ export function TerminalView({
         callbacks.current.onReconnect(tab.id);
       }
     });
-    const resizeSub = term.onResize(({ cols, rows }) => send({ type: "resize", cols, rows }));
+    const viewport = term.element?.querySelector<HTMLElement>(".xterm-viewport") ?? null;
+    const screen = term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
+    const syncScrollState = () => {
+      const buf = term.buffer.active;
+      setShowScrollBottom(isScrolledUp(buf.type, buf.baseY, buf.viewportY));
+    };
+    const scrollSub = term.onScroll(syncScrollState);
+    const writeSub = term.onWriteParsed(syncScrollState);
+    viewport?.addEventListener("scroll", syncScrollState, { passive: true });
+    const resizeSub = term.onResize(({ cols, rows }) => {
+      send({ type: "resize", cols, rows });
+      syncScrollState();
+    });
 
     const observer = new ResizeObserver(() => {
       if (visibleRef.current) safeFit();
@@ -338,24 +360,41 @@ export function TerminalView({
       if (keys) send({ type: "input", data: keys });
     };
 
-    // Touch: one finger scrolls, two fingers pinch the font size. Scrolling is fed to xterm
-    // as wheel events, so it behaves like a mouse wheel everywhere: scrollback in the shell,
-    // arrow keys in full-screen apps (less, vim), wheel reports when the app tracks the
-    // mouse (tmux mouse mode, htop). xterm's own touch scrolling does none of the latter.
+    // Touch: one finger scrolls, two fingers pinch the font size.
+    // In normal scrollback mode, mutate `.xterm-viewport.scrollTop` directly for
+    // sub-pixel smooth scrolling without layout reflow or synthetic wheel bursts.
+    // In alternate-screen or mouse-tracking apps (less, vim, htop, tmux), fall back
+    // to line-accumulated wheel events so those apps receive arrow/wheel input.
     let wheelRemainder = 0;
-    const scrollByPixels = (dy: number, clientX: number, clientY: number) => {
-      const screen = term.element?.querySelector<HTMLElement>(".xterm-screen");
-      if (!screen || term.rows === 0) return;
-      const rowHeight = screen.getBoundingClientRect().height / term.rows;
-      if (rowHeight <= 0) return;
-      wheelRemainder += dy;
-      const lines = Math.trunc(wheelRemainder / rowHeight);
-      if (lines === 0) return;
-      wheelRemainder -= lines * rowHeight;
-      for (let i = 0; i < Math.abs(lines); i++) {
+    let cachedRowHeight = 0;
+    const getRowHeight = (): number => {
+      if (cachedRowHeight > 0) return cachedRowHeight;
+      if (!screen || term.rows === 0) return 0;
+      const h = screen.getBoundingClientRect().height / term.rows;
+      if (h > 0) cachedRowHeight = h;
+      return h;
+    };
+    const scrollByPixels = (dy: number, clientX: number, clientY: number): boolean => {
+      const inNormalScrollback =
+        term.buffer.active.type === "normal" && term.modes.mouseTrackingMode === "none";
+      if (inNormalScrollback && viewport) {
+        const before = viewport.scrollTop;
+        const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+        const next = Math.max(0, Math.min(maxTop, before + dy));
+        if (next === before) return false;
+        viewport.scrollTop = next;
+        return true;
+      }
+      if (!screen) return false;
+      const rowHeight = getRowHeight();
+      if (rowHeight <= 0) return false;
+      const res = accumulateScrollLines(wheelRemainder, dy, rowHeight);
+      wheelRemainder = res.remainder;
+      if (res.lines === 0) return true;
+      for (let i = 0; i < Math.abs(res.lines); i++) {
         screen.dispatchEvent(
           new WheelEvent("wheel", {
-            deltaY: Math.sign(lines) * rowHeight,
+            deltaY: Math.sign(res.lines) * rowHeight,
             deltaMode: WheelEvent.DOM_DELTA_PIXEL,
             clientX,
             clientY,
@@ -364,18 +403,18 @@ export function TerminalView({
           }),
         );
       }
+      return true;
     };
 
     let pinchStartDist: number | null = null;
     let drag: { x: number; y: number; scrolling: boolean } | null = null;
-    /** Finger speed in px/ms; positive scrolls toward newer output. */
-    let velocity = 0;
-    let lastMoveAt = 0;
+    let touchSamples: TouchSample[] = [];
     let flingFrame = 0;
     const stopFling = () => {
       if (flingFrame) cancelAnimationFrame(flingFrame);
       flingFrame = 0;
     };
+    stopFlingRef.current = stopFling;
     const touchDistance = (touches: TouchList): number => {
       if (touches.length < 2) return 0;
       const dx = touches[0].clientX - touches[1].clientX;
@@ -384,15 +423,15 @@ export function TerminalView({
     };
     const onTouchStart = (event: TouchEvent) => {
       stopFling();
+      touchSamples = [];
+      wheelRemainder = 0;
+      cachedRowHeight = 0;
       if (event.touches.length === 2) {
         pinchStartDist = touchDistance(event.touches);
         drag = null;
       } else if (event.touches.length === 1) {
         const touch = event.touches[0];
         drag = { x: touch.clientX, y: touch.clientY, scrolling: false };
-        velocity = 0;
-        lastMoveAt = event.timeStamp;
-        wheelRemainder = 0;
       }
     };
     const onTouchMove = (event: TouchEvent) => {
@@ -414,11 +453,14 @@ export function TerminalView({
       if (!drag.scrolling) {
         if (Math.abs(dy) < TOUCH_SCROLL_SLOP_PX || Math.abs(dy) < Math.abs(touch.clientX - drag.x)) return;
         drag.scrolling = true;
+        // Anchor at the threshold point so crossing slop does not jump the viewport.
+        drag.x = touch.clientX;
+        drag.y = touch.clientY;
+        if (event.cancelable) event.preventDefault();
+        return;
       }
       if (event.cancelable) event.preventDefault();
-      const dt = Math.max(event.timeStamp - lastMoveAt, 1);
-      velocity = 0.8 * (dy / dt) + 0.2 * velocity;
-      lastMoveAt = event.timeStamp;
+      touchSamples = recordTouchSample(touchSamples, dy, event.timeStamp);
       drag.x = touch.clientX;
       drag.y = touch.clientY;
       scrollByPixels(dy, touch.clientX, touch.clientY);
@@ -427,19 +469,22 @@ export function TerminalView({
       if (event.touches.length < 2) pinchStartDist = null;
       if (event.touches.length > 0 || !drag) return;
       const last = drag;
+      const samples = touchSamples;
       drag = null;
+      touchSamples = [];
       // Fling only through scrollback; in full-screen apps it would flood them with keys.
       const inScrollback = term.buffer.active.type === "normal" && term.modes.mouseTrackingMode === "none";
       if (!last.scrolling || !inScrollback) return;
-      if (event.timeStamp - lastMoveAt > FLING_MAX_PAUSE_MS || Math.abs(velocity) < FLING_MIN_VELOCITY) return;
+      const velocity = computeFlingVelocity(samples, event.timeStamp);
+      if (Math.abs(velocity) < FLING_MIN_VELOCITY) return;
       let speed = velocity;
       let prev = performance.now();
       const step = (now: number) => {
-        const dt = now - prev;
+        const { deltaPx, nextSpeed } = stepFling(speed, now - prev, FLING_FRICTION, FLING_STOP_VELOCITY);
         prev = now;
-        scrollByPixels(speed * dt, last.x, last.y);
-        speed *= Math.pow(FLING_FRICTION, dt / 16);
-        flingFrame = Math.abs(speed) > FLING_STOP_VELOCITY ? requestAnimationFrame(step) : 0;
+        const moved = scrollByPixels(deltaPx, last.x, last.y);
+        speed = moved ? nextSpeed : 0;
+        flingFrame = speed !== 0 ? requestAnimationFrame(step) : 0;
       };
       flingFrame = requestAnimationFrame(step);
     };
@@ -505,7 +550,11 @@ export function TerminalView({
       host.removeEventListener("touchend", onTouchEnd, true);
       host.removeEventListener("touchcancel", onTouchEnd, true);
       stopFling();
+      stopFlingRef.current = () => {};
+      viewport?.removeEventListener("scroll", syncScrollState);
       observer.disconnect();
+      scrollSub.dispose();
+      writeSub.dispose();
       selectionSub.dispose();
       dataSub.dispose();
       resizeSub.dispose();
@@ -599,9 +648,33 @@ export function TerminalView({
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const handleScrollToBottom = () => {
+    stopFlingRef.current();
+    const term = termRef.current;
+    if (!term) return;
+    term.scrollToBottom();
+    const viewport = term.element?.querySelector<HTMLElement>(".xterm-viewport");
+    if (viewport) {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+    setShowScrollBottom(false);
+    term.focus();
+  };
+
   return (
     <div className="terminal-wrap">
       <div className="terminal-host" ref={containerRef} />
+      {showScrollBottom && (
+        <button
+          type="button"
+          className="terminal-scroll-bottom"
+          aria-label="Ke baris paling bawah"
+          title="Ke baris paling bawah"
+          onClick={handleScrollToBottom}
+        >
+          <Icon name="chevronDown" size={18} />
+        </button>
+      )}
       {notice && (
         <div className={`terminal-toast ${notice.kind === "bad" ? "is-bad" : ""}`} role="status">
           {notice.text}

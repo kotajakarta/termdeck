@@ -45,6 +45,7 @@ const PATHS = {
   check: "M20 6L9 17l-5-5",
   cloud: "M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z",
   chevronLeft: "M15 18l-6-6 6-6",
+  chevronDown: "M6 9l6 6 6-6",
 } as const;
 
 export type IconName = keyof typeof PATHS;

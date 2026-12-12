@@ -2251,6 +2251,39 @@ kbd {
   background: color-mix(in srgb, var(--bad) 16%, var(--panel-2));
 }
 
+.terminal-scroll-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel-2) 92%, transparent);
+  color: var(--text);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.terminal-scroll-bottom:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.terminal-scroll-bottom:active {
+  transform: scale(0.94);
+  background: var(--panel);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .terminal-host .xterm-viewport {
   scrollbar-color: var(--line-strong) transparent;
 }
